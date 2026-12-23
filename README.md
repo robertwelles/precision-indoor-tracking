@@ -117,3 +117,7 @@ sim/                   simulation and plots
 hardware/              OpenSCAD anchor mount
 docs/                  figures and screenshots
 ```
+
+## Author
+
+[robertwelles](https://github.com/robertwelles)
