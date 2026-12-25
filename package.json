@@ -1,11 +1,11 @@
 {
   "name": "precision-indoor-tracking",
-  "version": "1.0.0",
-  "description": "UWB indoor positioning: multilateration, filtering and accuracy estimates",
-  "main": "src/positioning.js",
+  "version": "1.1.0",
+  "description": "UWB indoor positioning: solving, tracking around blocked paths, and anchor setup",
+  "main": "src/index.js",
   "scripts": {
-    "test": "node --test test/positioning.test.js",
-    "simulate": "node sim/simulate.js && python sim/plot.py"
+    "test": "node --test",
+    "simulate": "node sim/simulate.js && node sim/blocked.js && python sim/plot.py"
   },
   "engines": { "node": ">=18" }
 }

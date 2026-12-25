@@ -27,3 +27,26 @@ for a,f,t in zip(ax,['none','oneeuro','kalman'],['Raw solve','One-Euro filter','
     a.set_title(f"{t}\nmedian {d['filt'][f]['p50']*100:.0f} cm",fontsize=11);a.set_aspect('equal');a.set_xlabel('x (m)')
 ax[0].set_ylabel('y (m)');ax[0].legend(frameon=False,loc='lower left',fontsize=9)
 fig.savefig(os.path.join(OUT,'tracks.webp'),dpi=130)
+# blocked paths (sim/blocked.js)
+INK,MUTED='#191919','#666666'
+COL={'Least squares + Kalman':'#f47230','Range tracker':'#00b894','Map tracker':'#257de0'}
+b=json.load(open(os.path.join(HERE,'blocked.json')));w=b['world'];scene=b['results'][2]
+fig,ax=plt.subplots(1,3,figsize=(13,4.7),constrained_layout=True,sharey=True)
+for a,(name,c) in zip(ax,COL.items()):
+    m=scene['methods'][name]
+    for s in w['shelves']: a.add_patch(plt.Rectangle((s['x0'],s['y0']),s['x1']-s['x0'],s['y1']-s['y0'],color='#d9d9d6',lw=0))
+    a.plot(*zip(*b['truth']),color='#a8a8a4',lw=4,label='true path')
+    a.plot(*zip(*[p for p in m['track'] if p]),color=c,lw=1.5,label='tracked')
+    a.scatter([p['x'] for p in w['anchors']],[p['y'] for p in w['anchors']],marker='^',s=60,c=INK,zorder=3,clip_on=False,label='anchor')
+    a.set_title(f"{name}\nmedian {m['p50']*100:.0f} cm, 95% under {m['p95']*100:.0f} cm",fontsize=11,color=INK)
+    a.set_aspect('equal');a.set_xlim(-.5,22.5);a.set_ylim(-.5,16.5);a.set_xlabel('x (m)',color=MUTED);a.tick_params(colors=MUTED)
+ax[0].set_ylabel('y (m)',color=MUTED)
+h,l=ax[0].get_legend_handles_labels();fig.legend(h,l,loc='outside lower center',ncols=3,frameon=False,fontsize=10)
+fig.savefig(os.path.join(OUT,'blocked_tracks.webp'),dpi=130)
+fig,ax=plt.subplots(1,2,figsize=(11,3.9),constrained_layout=True,sharey=True)
+for a,r in zip(ax,b['results'][1:]):
+    for name,c in COL.items(): a.plot(np.array(r['methods'][name]['cdf'])*100,np.arange(101),color=c,lw=2,label=name)
+    a.set_xlim(0,150);a.set_ylim(0,100);a.grid(alpha=.2);a.tick_params(colors=MUTED)
+    a.set_title(f"{r['name'].split(', ')[1]}, {r['blocked']*100:.0f}% of paths blocked by shelves",fontsize=11,color=INK);a.set_xlabel('Position error (cm)',color=MUTED)
+ax[0].set_ylabel('Share of fixes within error (%)',color=MUTED);ax[1].legend(frameon=False,loc='lower right')
+fig.savefig(os.path.join(OUT,'blocked_error.webp'),dpi=130)
