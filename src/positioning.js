@@ -166,6 +166,85 @@
   }
 
   /* =======================================================================
+   * ROBUST SOLVE  —  same job as multilaterate(), but survives blocked paths.
+   *
+   * When a shelf or a person blocks the direct path, the radio times a longer
+   * path, so the range comes out too long, never too short. Plain least squares
+   * spreads that error into the fix. Here every pair of ranges proposes
+   * candidate points, each candidate is scored against all ranges with a cost
+   * that stops growing for outliers, and the winner is refined on the ranges
+   * that agree with it. One bad range needs three good ones to be found out.
+   *
+   * anchors: [{x, y, dz}], dz = anchor height minus tag height (default 0).
+   * ranges are straight-line distances; heights are handled in the model.
+   * Returns multilaterate()'s fields plus used / rejected (indices into the
+   * input) and consistent (false when no three ranges agree).
+   * ==================================================================== */
+  function robustLocate(anchors, ranges, opts) {
+    opts = opts || {};
+    const sigma = opts.sigma || 0.10, hint = opts.hint || null;
+    const obs = [];
+    for (let i = 0; i < anchors.length; i++) {
+      const a = anchors[i], d = ranges[i];
+      if (a && Number.isFinite(d) && d >= 0) obs.push({ i, x: a.x, y: a.y, dz: a.dz || 0, d, flat: floorRange(d, a.dz) });
+    }
+    const n = obs.length;
+    const excess = (o, p) => (o.d - Math.hypot(p.x - o.x, p.y - o.y, o.dz)) / sigma;
+    const plain = multilaterate(obs, obs.map((o) => o.flat), { hint });
+    if (!plain.ok || n < 3) return Object.assign(plain, { used: obs.map((o) => o.i), rejected: [], consistent: plain.ok });
+
+    // Too long is cheap (blocked path), too short is expensive (not physical).
+    const cost = (p) => {
+      let c = 0;
+      for (const o of obs) { const e = excess(o, p); c += Math.min(e * e, e > 0 ? 9 : 25); }
+      if (hint) c += Math.min(1, ((p.x - hint.x) ** 2 + (p.y - hint.y) ** 2) / 4);
+      return c;
+    };
+    let best = plain, bestCost = cost(plain);
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+      const s = twoAnchor([obs[i], obs[j]], [obs[i].flat, obs[j].flat], null);
+      if (!s.ok) continue;
+      for (const p of [s, s.alt]) { const c = cost(p); if (c < bestCost) { best = p; bestCost = c; } }
+    }
+
+    // Refine on the ranges that agree, then re-check which ones those are.
+    let p = { x: best.x, y: best.y }, used = [];
+    for (let round = 0; round < 4; round++) {
+      const next = obs.filter((o) => Math.abs(excess(o, p)) < 3);
+      if (next.length < 3 || (round && next.length === used.length && next.every((o, k) => o === used[k]))) break;
+      used = next;
+      p = refine(used, p);
+    }
+    const consistent = used.length >= 3;
+    if (!consistent) { used = obs; p = { x: plain.x, y: plain.y }; }
+    let ss = 0;
+    for (const o of used) ss += (excess(o, p) * sigma) ** 2;
+    return { ok: true, x: p.x, y: p.y, residual: Math.sqrt(ss / used.length), nAnchors: n, gdop: gdop(used, p),
+             used: used.map((o) => o.i), rejected: obs.filter((o) => !used.includes(o)).map((o) => o.i), consistent };
+  }
+
+  // Gauss-Newton on straight-line ranges with known height differences.
+  function refine(obs, p) {
+    for (let it = 0; it < 12; it++) {
+      let a = 0, b = 0, c = 0, g0 = 0, g1 = 0;
+      for (const o of obs) {
+        const dx = p.x - o.x, dy = p.y - o.y, rng = Math.hypot(dx, dy, o.dz) || 1e-9;
+        const jx = dx / rng, jy = dy / rng, r = rng - o.d;
+        a += jx * jx; b += jx * jy; c += jy * jy; g0 += jx * r; g1 += jy * r;
+      }
+      const lambda = 1e-6 * (a + c);
+      const s = solve2x2(a + lambda, b, b, c + lambda, g0, g1);
+      if (!s) break;
+      p = { x: p.x - s.x, y: p.y - s.y };
+      if (Math.hypot(s.x, s.y) < 1e-6) break;
+    }
+    return p;
+  }
+
+  // Straight-line range to distance along the floor, for an anchor dz higher.
+  function floorRange(d, dz) { return dz ? Math.sqrt(Math.max(0, d * d - dz * dz)) : d; }
+
+  /* =======================================================================
    * CALIBRATION  —  2-point similarity (rotation + translation [+ scale])
    * mapping the anchor/UWB frame onto map metres.
    *
@@ -311,14 +390,21 @@
    *     anchors: [{id:1,x:0,y:0},{id:2,x:22,y:0},{id:3,x:0,y:16},{id:4,x:22,y:16}],
    *     calibration: null,               // or makeCalibration(...) result
    *     filter: 'oneeuro',               // 'oneeuro' | 'kalman' | 'ema' | 'none'
-   *     filterCfg: {}
+   *     filterCfg: {},
+   *     solver: 'ls',                    // 'ls' | 'robust' (rejects blocked paths)
+   *     tagHeight: 1.0                   // used with an anchor's z, if it has one
    *   });
+   *   Anchors may also carry z (height, m) and offset (m, subtracted from its
+   *   ranges; see survey.js). For the best tracking use RangeTracker (tracker.js).
    *   const out = pos.update([{id:1,d:9.2},{id:3,d:7.1},{id:4,d:15.0}], tSeconds);
    *   // out = { ok, x, z, raw:{x,z}, residual, gdop, nAnchors, accuracy }
    * ==================================================================== */
   class Pipeline {
     constructor(cfg) {
       cfg = cfg || {};
+      this.tagHeight = cfg.tagHeight || 0;
+      this.solver = cfg.solver || 'ls';
+      this.sigma = cfg.sigma || 0.10;      // range noise the robust solver expects, m
       this.setAnchors(cfg.anchors || []);
       this.calibration = cfg.calibration || identityCalibration;
       this.filter = makeFilter(cfg.filter, cfg.filterCfg);
@@ -328,7 +414,10 @@
     }
     setAnchors(list) {
       this.anchorById = {};
-      for (const a of list) this.anchorById[a.id] = { x: a.x, y: a.y };
+      for (const a of list) {
+        this.anchorById[a.id] = { x: a.x, y: a.y, offset: a.offset || 0,
+                                  dz: a.z == null ? 0 : a.z - this.tagHeight };
+      }
     }
     setCalibration(cal) { this.calibration = cal || identityCalibration; }
 
@@ -337,9 +426,11 @@
       const anchors = [], ds = [];
       for (const r of rangeList || []) {
         const a = this.anchorById[r.id];
-        if (a) { anchors.push(a); ds.push(r.d); }
+        if (a) { anchors.push(a); ds.push(r.d - a.offset); }
       }
-      const sol = multilaterate(anchors, ds, { hint: this.last });
+      const sol = this.solver === 'robust'
+        ? robustLocate(anchors, ds, { hint: this.last, sigma: this.sigma })
+        : multilaterate(anchors, ds.map((d, i) => floorRange(d, anchors[i].dz)), { hint: this.last });
       if (!sol.ok) return { ok: false, reason: sol.reason, nAnchors: sol.nAnchors };
       this.last = { x: sol.x, y: sol.y };
 
@@ -363,7 +454,7 @@
   }
 
   return {
-    multilaterate, makeCalibration, identityCalibration,
+    multilaterate, robustLocate, floorRange, gdop, makeCalibration, identityCalibration,
     EMA, OneEuro, KalmanCV, makeFilter, Pipeline, _M: M, _solve2x2: solve2x2,
   };
 });
